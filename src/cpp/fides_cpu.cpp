@@ -398,6 +398,10 @@ struct GraphData {
     U32 gpuStampWaveEpoch = 0;
     I64 lastTailFbCount = 0;
     int microStuckRounds = 0;
+    size_t prevOverusedCount = 0;
+    int tailStallRounds = 0;
+    int curRouteIter = 0;
+    bool inTailSolver = false;
     struct MegaCacheEntry { U32 netId = UINT32_MAX; U32 layoutVersion = 0; U32 mask = 0; };
     MegaCacheEntry megaCache[1024];
     U32 megaCacheClock = 0;
@@ -706,7 +710,13 @@ struct SearchQuery {
     U32 source, sink;
     U32 altSinks[5];
     uint8_t altCount;
+    uint8_t allGoalsMask;
+    uint8_t seenGoalsMask;
     bool isExcl;
+    U32 bestGoalNode;
+    float bestGoalTotal;
+    I64 firstGoalPops;
+    I64 postGoalBudget;
     int xmin, ymin, xmax, ymax;
     int origXmin, origXmax;
     bool useBox, uturn, cross, north, south;
@@ -751,6 +761,14 @@ inline bool isQueryGoal(const SearchQuery& q, U32 node) {
     return false;
 }
 
+inline uint8_t goalBitOf(const SearchQuery& q, U32 node) {
+    if (node == q.sink) return uint8_t(1u);
+    for (uint8_t i = 0u; i < q.altCount; ++i) {
+        if (q.altSinks[i] == node) return static_cast<uint8_t>(1u << (i + 1u));
+    }
+    return uint8_t(0u);
+}
+
 inline bool isAccessibleSinkCached(
         U32 child, const NodeGeomHot& cg, const SearchQuery& q,
         int& outOcc, int& outSame, bool& hasUsage) {
@@ -776,7 +794,13 @@ inline int checkAccessAndLookahead(
                 outOcc = getUsage(child, outSame);
                 hasUsage = true;
             }
-            if (outSame > 0) return 1;
+            if (outSame > 0) {
+                q.seenGoalsMask |= goalBitOf(q, child);
+                if (q.seenGoalsMask == q.allGoalsMask && q.bestGoalNode != UINT32_MAX) {
+                    q.earlyTermination = true;
+                }
+                return 1;
+            }
             q.earlyTermination = !willOveruseCached(child, outOcc, outSame, hasUsage);
         }
         return 0;
@@ -908,7 +932,14 @@ int expandNode(U32 u, float uUpstream, U32 entering, SearchQuery& q, int depth) 
         int occVal = 0;
         bool hasUsage = false;
         int acc = checkAccessAndLookahead(u, pg, entering, child, cg, childX, childY, q, lookahead, occVal, sameUses, hasUsage);
-        if (acc == 1) continue;
+        if (acc == 1) {
+            if (q.earlyTermination && q.bestGoalNode != UINT32_MAX) {
+                S.heap.clear();
+                S.pushHeap(q.bestGoalTotal, q.bestGoalNode);
+                return 0;
+            }
+            continue;
+        }
         if (acc < 0) return STATUS_FALLBACK;
 
         if (!hasUsage) {
@@ -1001,6 +1032,20 @@ int expandNode(U32 u, float uUpstream, U32 entering, SearchQuery& q, int depth) 
         cs->prev = u;
         cs->upstream = newPartial;
         cs->total = newTotal;
+        if (!q.isExcl && !q.earlyTermination) {
+            uint8_t gbit = goalBitOf(q, child);
+            if (gbit != 0u) {
+                q.seenGoalsMask |= gbit;
+                if (q.firstGoalPops < 0) q.firstGoalPops = q.nodesPopped;
+                if (newTotal < q.bestGoalTotal) {
+                    q.bestGoalTotal = newTotal;
+                    q.bestGoalNode = child;
+                }
+                if (q.seenGoalsMask == q.allGoalsMask && q.bestGoalNode != UINT32_MAX) {
+                    q.earlyTermination = true;
+                }
+            }
+        }
         if (lookahead) {
             ++q.nodesPopped;
             int rc = expandNode(child, newPartial, u, q, depth + 1);
@@ -1009,7 +1054,11 @@ int expandNode(U32 u, float uUpstream, U32 entering, SearchQuery& q, int depth) 
         } else {
             if (q.earlyTermination) {
                 S.heap.clear();
-                S.pushHeap(newTotal, child);
+                if (!q.isExcl && q.bestGoalNode != UINT32_MAX && q.seenGoalsMask == q.allGoalsMask) {
+                    S.pushHeap(q.bestGoalTotal, q.bestGoalNode);
+                } else {
+                    S.pushHeap(newTotal, child);
+                }
                 return 0;
             }
             S.pushHeap(newTotal, child);
@@ -1080,7 +1129,39 @@ I32 runProbe(
     q.source = c.src;
     q.sink = c.sink;
     q.altCount = c.altCount;
+    q.allGoalsMask = static_cast<uint8_t>((1u << (1u + c.altCount)) - 1u);
+    q.seenGoalsMask = 0u;
     q.isExcl = isExcl;
+    q.bestGoalNode = UINT32_MAX;
+    q.bestGoalTotal = std::numeric_limits<float>::infinity();
+    q.firstGoalPops = -1;
+    {
+        static const I64 basePostGoalPops = []() -> I64 {
+            const char* env = std::getenv("FIDES_V98_POST_GOAL_POPS");
+            if (env && env[0]) {
+                long long v = std::atoll(env);
+                return (v <= 0) ? 0LL : static_cast<I64>(v);
+            }
+            return 2000000LL;
+        }();
+        if (basePostGoalPops <= 0LL || G.curRouteIter <= 18) {
+            q.postGoalBudget = 0LL;
+        } else if (G.inTailSolver) {
+            if (G.microStuckRounds >= 10) {
+                q.postGoalBudget = 0LL;
+            } else if (G.microStuckRounds >= 3) {
+                q.postGoalBudget = std::max<I64>(basePostGoalPops, 4500000LL);
+            } else if (G.microStuckRounds >= 2) {
+                q.postGoalBudget = std::max<I64>(basePostGoalPops, 3000000LL);
+            } else {
+                q.postGoalBudget = std::min<I64>(basePostGoalPops, 1500000LL);
+            }
+        } else if (G.consecCongested[connIdx] >= 4u) {
+            q.postGoalBudget = std::max<I64>(basePostGoalPops, 3500000LL);
+        } else {
+            q.postGoalBudget = basePostGoalPops;
+        }
+    }
     for (uint8_t ai = 0u; ai < c.altCount && ai < 5u; ++ai) {
         q.altSinks[ai] = G.altSinkPool[c.altStart + ai];
     }
@@ -1162,6 +1243,11 @@ I32 runProbe(
         ++q.nodesPopped;
         if (isQueryGoal(q, u)) {
             target = u;
+            break;
+        }
+        if (!q.isExcl && q.postGoalBudget > 0 && q.bestGoalNode != UINT32_MAX
+                && q.firstGoalPops >= 0 && (q.nodesPopped - q.firstGoalPops) >= q.postGoalBudget) {
+            target = q.bestGoalNode;
             break;
         }
         NodeSlot* us = S.slotForRead(u);
@@ -2086,6 +2172,10 @@ static bool preinitStaticImpl(const std::string& rrgPath, const std::string& lay
     G.gpuStampWaveEpoch = 0;
     G.lastTailFbCount = 0;
     G.microStuckRounds = 0;
+    G.prevOverusedCount = 0;
+    G.tailStallRounds = 0;
+    G.curRouteIter = 0;
+    G.inTailSolver = false;
     G.corrInit = false;
     G.snapReady = false;
     G.snapOffsets.clear();
@@ -2937,6 +3027,8 @@ JNIEXPORT void JNICALL Java_com_xilinx_rapidwright_rwroute_FidesNativeCpu_native
         jlongArray jOutStats) {
     auto tStarted = std::chrono::steady_clock::now();
     ensureGpuInitJoined();
+    G.curRouteIter = static_cast<int>(routeIter);
+    G.inTailSolver = false;
     if (!G.ready || activeCount <= 0) {
         jlong zero[12] = {0};
         zero[1] = static_cast<jlong>(G.overusedList.size());
@@ -5269,7 +5361,7 @@ JNIEXPORT void JNICALL Java_com_xilinx_rapidwright_rwroute_FidesNativeCpu_native
     auto runGpuPass = [&](const std::vector<I32>& passItems, int curBudget, int passTier,
                           const std::vector<I32>* cpuOverlapItems = nullptr, bool forceTierB1 = false) {
         if (G.gpuEnabled && passTier == 1 && routeIter == 1 && !forceTierB1
-                && passItems.size() >= 32768u && G.gpuCount >= 2) {
+                && passItems.size() >= 32768u && G.gpuCount == 2) {
             const size_t nPass = passItems.size();
             struct ItemBBox {
                 I64 work;
@@ -5638,16 +5730,22 @@ JNIEXPORT void JNICALL Java_com_xilinx_rapidwright_rwroute_FidesNativeCpu_native
     double p1S = 0.0, p2S = 0.0, p3S = 0.0, megaS = 0.0;
     size_t p2N = 0, p3N = 0, megaN = 0;
 
-    if ((routeIter >= 45 && activeCount <= 64) || (routeIter >= 50 && activeCount <= 96)) {
-        // v52 Bounded Reactive Tail Solver (preserves v49 escNbr(96) + 6M/pad=96 convergence,
-        // adds tailFailStreak skip of redundant 2M+4M and bounded 8M/pad=128 before R78+ fallback):
+    const bool enterTailSolver = (routeIter >= 45 && activeCount <= 64)
+            || (routeIter >= 50 && activeCount <= 96)
+            || (routeIter >= 35 && G.overusedList.size() <= 8u && activeCount <= 24 && G.tailStallRounds >= 2);
+    if (enterTailSolver) {
+        G.inTailSolver = true;
+        // v52/v98 Bounded Reactive Tail Solver:
         auto tTail0 = std::chrono::steady_clock::now();
         std::vector<U32> clusterConns(activeCount);
         for (int i = 0; i < activeCount; ++i) clusterConns[i] = static_cast<U32>(activeConns[i]);
         const bool escNbr = (routeIter >= 55 && G.lastTailFbCount > 0) || (routeIter >= 78);
         const bool widenNbr = escNbr || (routeIter >= 58 && G.overusedList.size() <= 12u && activeCount <= 24);
 
-        if (((routeIter >= 54 && activeCount <= 24) || (routeIter >= 56 && activeCount <= 64 && escNbr))
+        if (((routeIter >= 54 && activeCount <= 24)
+                || (routeIter >= 56 && activeCount <= 64 && escNbr)
+                || (routeIter >= 46 && G.overusedList.size() <= 12u && activeCount <= 24)
+                || (routeIter >= 40 && G.overusedList.size() <= 8u && activeCount <= 24 && G.tailStallRounds >= 2))
                 && !G.overusedList.empty()) {
             struct OvCoord { I32 x; I32 y; };
             std::vector<OvCoord> ovCoords;
@@ -5784,21 +5882,29 @@ JNIEXPORT void JNICALL Java_com_xilinx_rapidwright_rwroute_FidesNativeCpu_native
             const bool rUse = isAct ? (buse[idxPos] != 0) : false;
             const int pad0 = (routeIter >= 55) ? (isAct ? 24 : 12) : 0;
             const uint8_t fs = G.tailFailStreak[connIdx];
-            const bool highPopsSkip2M4M = isAct && fs == 0u && routeIter >= 55
-                    && overNow <= 8u && activeCount <= 48 && G.lastPops[connIdx] >= 2500000LL;
+            const bool highPopsSkip2M4M = isAct && (
+                    (fs == 0u && routeIter >= 55 && overNow <= 8u && activeCount <= 48 && G.lastPops[connIdx] >= 2500000LL)
+                    || (G.microStuckRounds >= 3 && overNow <= 4u && G.lastPops[connIdx] >= 1500000LL));
             I32 rc = 0;
-            if (!isAct || (fs == 0u && !(microStalled && G.lastTailFbCount > 0) && !highPopsSkip2M4M)) {
+            if (!isAct) {
+                I64 pops = 0;
+                rc = runProbe(connIdx, rx0, ry0, rx1, ry1, rUse,
+                              shareWeight, rnodeCostWeight, rnodeWLWeight, estWlWeight,
+                              500000, singlePath, pops, pad0);
+                totalPops += pops;
+                G.lastPops[connIdx] = pops;
+            } else if (fs == 0u && !(microStalled && G.lastTailFbCount > 0) && !highPopsSkip2M4M) {
                 I64 pops = 0;
                 rc = runProbe(connIdx, rx0, ry0, rx1, ry1, rUse,
                               shareWeight, rnodeCostWeight, rnodeWLWeight, estWlWeight,
                               2000000, singlePath, pops, pad0);
                 totalPops += pops;
                 G.lastPops[connIdx] = pops;
-                if (rc <= 0 && !(isAct && microStalled)) {
+                if (rc <= 0 && !microStalled) {
                     I64 pops2 = 0;
                     rc = runProbe(connIdx, rx0, ry0, rx1, ry1, false,
                                   shareWeight, rnodeCostWeight, rnodeWLWeight, estWlWeight,
-                                  4000000, singlePath, pops2, isAct ? 48 : 24);
+                                  4000000, singlePath, pops2, 48);
                     totalPops += pops2;
                     G.lastPops[connIdx] += pops2;
                 }
@@ -5806,6 +5912,7 @@ JNIEXPORT void JNICALL Java_com_xilinx_rapidwright_rwroute_FidesNativeCpu_native
             if (isAct && rc <= 0 && (escNbr || fs >= 1u || microStalled || highPopsSkip2M4M || (routeIter >= 62 && activeCount <= 24))) {
                 I64 pops3 = 0;
                 const bool allowUnboundedNow = (routeIter >= 74
+                        || (G.microStuckRounds >= 3 && overNow <= 4u)
                         || (microStalled && G.microStuckRounds >= 2)
                         || (routeIter >= 60 && fs >= 3u)
                         || (routeIter >= 62 && activeCount <= 24));
@@ -5848,6 +5955,7 @@ JNIEXPORT void JNICALL Java_com_xilinx_rapidwright_rwroute_FidesNativeCpu_native
                 commitStampedPath(connIdx, netId, singlePath);
                 G.connPaths[connIdx].swap(singlePath);
                 G.connRouted[connIdx] = 1;
+                if (!isAct) activeConns.push_back(static_cast<I32>(connIdx));
                 ++routedCount;
                 ++serialCommits;
             } else {
@@ -5869,6 +5977,7 @@ JNIEXPORT void JNICALL Java_com_xilinx_rapidwright_rwroute_FidesNativeCpu_native
             }
         }
         G.lastTailFbCount = (routeIter >= 54) ? fallbackCount : 0;
+        G.inTailSolver = false;
         p3S = std::chrono::duration<double>(std::chrono::steady_clock::now() - tTail0).count();
     } else {
     G.lastTailFbCount = 0;
@@ -6035,6 +6144,18 @@ JNIEXPORT void JNICALL Java_com_xilinx_rapidwright_rwroute_FidesNativeCpu_native
             std::chrono::steady_clock::now() - tStarted).count();
 
     I64 totalExcess = 0;
+    const char* v97DiagEnv = std::getenv("FIDES_V97_DIAG");
+    if (v97DiagEnv != nullptr && std::strcmp(v97DiagEnv, "1") == 0
+            && routeIter >= 30 && G.overusedList.size() <= 8u) {
+        const I32 capD = static_cast<I32>(G.ord[CAPACITY]);
+        for (U32 oid : G.overusedList) {
+            fprintf(stdout, "V97_DIAG iter=%d OV node=%u occ=%d cap=%d hist=%.2f tile=(%d,%d) typeFlags=%u\n",
+                    routeIter, oid, G.occ[oid], capD, G.hist[oid],
+                    static_cast<int>(G.geomHot[oid].endTileX), static_cast<int>(G.geomHot[oid].tileY),
+                    static_cast<unsigned>(G.geomHot[oid].typeFlags));
+        }
+        fflush(stdout);
+    }
     for (U32 id : G.overusedList) {
         I32 ov = G.occ[id] - cap;
         if (ov > 0) totalExcess += ov;
@@ -6088,7 +6209,17 @@ JNIEXPORT jint JNICALL Java_com_xilinx_rapidwright_rwroute_FidesNativeCpu_native
         histIds.reserve(G.overusedList.size());
         histVals.reserve(G.overusedList.size());
     }
-    const bool microStuck = (routeIter >= 55 && !G.overusedList.empty() && G.overusedList.size() <= 2u && G.lastTailFbCount == 0);
+    const size_t curOvSz = G.overusedList.size();
+    if (curOvSz > 0u && curOvSz <= 16u && G.prevOverusedCount > 0u
+            && (curOvSz >= G.prevOverusedCount || (curOvSz <= 8u && G.prevOverusedCount <= 8u))) {
+        ++G.tailStallRounds;
+    } else {
+        G.tailStallRounds = 0;
+    }
+    G.prevOverusedCount = curOvSz;
+    const bool microStuck = (curOvSz > 0u) && (
+            (routeIter >= 55 && curOvSz <= 2u && G.lastTailFbCount == 0)
+            || (routeIter >= 35 && curOvSz <= 4u && G.tailStallRounds >= 2));
     if (microStuck) ++G.microStuckRounds;
     else G.microStuckRounds = 0;
     const float microMult = !microStuck ? 1.0f : ((G.microStuckRounds >= 2) ? 4.0f : 2.5f);

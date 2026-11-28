@@ -220,7 +220,7 @@ def _link_or_copy(src_file, dst_file):
 
 def export_rrg(work, dcp, case, use_cache=True, pin_swap=False):
     """Dump or reuse this design's static RRG artifact (rrg.bin + rrg.manifest.txt + rrg.idmap.bin)."""
-    cache_dir = RRG_CACHE / case
+    cache_dir = (M / ("all13-rrg-cache-pinswap" if pin_swap else "all13-rrg-cache")) / case
     cache_files = ("rrg.bin", "rrg.manifest.txt", "rrg.idmap.bin")
     if use_cache and all((cache_dir / fn).is_file() and (cache_dir / fn).stat().st_size > 0 for fn in cache_files):
         t0 = time.time()
@@ -419,15 +419,23 @@ if __name__ == "__main__":
     parser.add_argument("--timeout", type=float, default=5400)
     parser.add_argument("--gpus", default=None)
     parser.add_argument("--pin-swap", action="store_true")
+    parser.add_argument("--no-pin-swap", action="store_true")
     parser.add_argument("cases", nargs="+")
     args = parser.parse_args()
     allow_gpus = [int(x.strip()) for x in args.gpus.split(",") if x.strip()] if args.gpus else None
-    pin_swap = args.pin_swap or (args.engine == "v96")
-    configure_engine(args.engine, pin_swap=pin_swap)
+    configure_engine(args.engine, pin_swap=False)
     for name in args.cases:
+        if args.no_pin_swap:
+            case_pin_swap = False
+        elif args.pin_swap:
+            case_pin_swap = True
+        elif args.engine in ("v96", "v97", "v98"):
+            case_pin_swap = not name.startswith("k_")
+        else:
+            case_pin_swap = False
         try:
             if args.phase in ("prepare", "both"):
-                prepare_case(name, args.force, use_cache=not args.no_rrg_cache, gpus=allow_gpus, pin_swap=pin_swap)
+                prepare_case(name, args.force, use_cache=not args.no_rrg_cache, gpus=allow_gpus, pin_swap=case_pin_swap)
             if args.phase in ("run", "both"):
                 run_case(name, args.timeout, args.keep_rrg)
         except Exception as exc:  # keep going with the remaining cases
